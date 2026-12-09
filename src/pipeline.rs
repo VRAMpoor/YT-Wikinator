@@ -372,6 +372,10 @@ const RUN_FAILURES_WITHOUT_SUCCESS: usize = 3;
 /// little to judge. No analyzer ran.
 pub const INSUFFICIENT_ANALYZER: &str = "info:insufficient";
 
+/// `analyzer_type` of a row stored for a video skipped because its transcript
+/// already appears in the library under another video ID.
+pub const DUPLICATE_ANALYZER: &str = "info:duplicate";
+
 /// Value in the slop_score column of such a row. Nothing was measured; 0 so
 /// that no reader takes the video for slop. Readers show `info_status`.
 const INSUFFICIENT_PLACEHOLDER_SCORE: u32 = 0;
@@ -974,6 +978,43 @@ impl IngestionPipeline {
         Ok(insight)
     }
 
+    /// Records a video skipped because its transcript duplicates an existing
+    /// kept video. Marks it processed and disqualified so future crawls skip
+    /// it and the duplicate stays out of the library and channel average.
+    fn store_duplicate(
+        &self,
+        db: &Database,
+        video: &Video,
+        dup: &crate::dedup::DuplicateMatch,
+    ) -> Result<InsightResult> {
+        let reason = dup.reason();
+        let mut insight = InsightResult {
+            video_id: video.id.clone(),
+            slop_score: INSUFFICIENT_PLACEHOLDER_SCORE,
+            is_worth_keeping: false,
+            quality_rating: "Duplicate".to_string(),
+            summary: format!("Skipped as a duplicate: {}.", reason),
+            key_insights: vec![],
+            takeaways: vec![],
+            quotes: vec![],
+            topics: vec![],
+            mentioned_creators: vec![],
+            analyzer_type: DUPLICATE_ANALYZER.to_string(),
+            category: None,
+        };
+
+        let judgment = InsightJudgment {
+            info_status: Some(INFO_INSUFFICIENT.to_string()),
+            info_reason: Some(reason.clone()),
+            ..Default::default()
+        };
+        db.save_insight_judged(&insight, &judgment)?;
+        db.exclude_video(&video.id, Some(&reason))?;
+        db.update_video_status(&video.id, STATUS_PROCESSED)?;
+        self.respect_manual_category(db, &mut insight);
+        Ok(insight)
+    }
+
     /// The "too little content" check on a complete transcript: Some(reason)
     /// when the video cannot be judged (see `insufficient_reason`).
     fn insufficiency(&self, db: &Database, transcript: &CleanedTranscript) -> Option<String> {
@@ -1199,6 +1240,18 @@ impl IngestionPipeline {
             return self.store_insufficient(&db, video, &reason);
         }
 
+        // 3.6. Skip duplicate re-uploads or shorter clips already covered in the library.
+        if let Some(dup) = db.find_duplicate_of(&video.id, &cleaned.text)? {
+            println!(
+                "    {} Duplicate of {} ({}) — {:.0}% transcript overlap. Skipped, not scored or filed twice.",
+                "⏭".yellow(),
+                dup.original_video_id,
+                dup.original_title,
+                dup.overlap_ratio * 100.0
+            );
+            return self.store_duplicate(&db, video, &dup);
+        }
+
         // 4. Analyze the whole stored transcript
         match partial_pct {
             Some(pct) => println!(
@@ -1213,7 +1266,26 @@ impl IngestionPipeline {
         let analysis = analyzer.analyze_with_coverage(&video.title, cleaned).await?;
 
         // 5. Save insight, verdict, coverage and video status
-        self.store_analysis(&db, &video.id, analysis)
+        let insight = self.store_analysis(&db, &video.id, analysis)?;
+
+        // If this newly kept full video covers any shorter kept clip(s),
+        // supersede those clips so the full analysis stands alone.
+        if insight.is_worth_keeping {
+            if let Ok(clips) = db.find_kept_clips_subsumed_by(&video.id, &video.title, &cleaned.text) {
+                for (clip_id, clip_match) in clips {
+                    if db.exclude_video(&clip_id, Some(&clip_match.clip_reason())).is_ok() {
+                        println!(
+                            "    {} Superseded shorter duplicate clip {} ({:.0}% covered by this video).",
+                            "🧹".yellow(),
+                            clip_id,
+                            clip_match.overlap_ratio * 100.0
+                        );
+                    }
+                }
+            }
+        }
+
+        Ok(insight)
     }
 
     /// Analyses an already ingested video again from its stored cleaned
@@ -1668,6 +1740,7 @@ impl IngestionPipeline {
 
         // ---- Phase 1: fetch the feeds, build the work list ----------------------
         let mut work: Vec<WorkItem> = Vec::new();
+        let mut queued_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         // Error of the last feed that could not be fetched, for the message.
         let mut last_feed_error: Option<String> = None;
         // A feed that does not answer properly is asked once more after all the
@@ -1777,6 +1850,10 @@ impl IngestionPipeline {
                             v_item.video_id
                         );
                     }
+                    continue;
+                }
+
+                if !queued_ids.insert(v_item.video_id.clone()) {
                     continue;
                 }
 
@@ -3959,5 +4036,99 @@ mod tests {
         assert!(!stops_crawl(&wrong_key, 1));
         assert!(stops_crawl(&wrong_key, 2));
         assert!(llm_stop_hint(&wrong_key).contains("settings"));
+    }
+
+    fn distinct_prose(sentences: usize, offset: usize) -> String {
+        (0..sentences)
+            .map(|k| {
+                let n = k + offset;
+                format!(
+                    "Segment {} examines how asynchronous systems coordinate storage buffers without lock contention under heavy batch throughput.",
+                    n
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[tokio::test]
+    async fn duplicate_transcript_is_skipped_before_calling_llm() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (url, log) = stub_llm_logged(GOOD_ANSWER);
+        let p = pipeline(&dir, Some(url));
+
+        let full_text = distinct_prose(18, 1);
+        let v_orig = video("vidORIG0001", "First Upload", "pending");
+        seed(&p, &v_orig, Some(&full_text));
+        let orig_insight = p
+            .judge_transcript(p.db().expect("db"), &v_orig, &p.db().expect("db").get_transcript(&v_orig.id).expect("r").expect("t"))
+            .await
+            .expect("judge orig");
+        assert!(orig_insight.is_worth_keeping);
+        assert_eq!(log.lock().expect("log").len(), 1);
+
+        let db = p.db().expect("db");
+        db.recalculate_channel_stats(CHANNEL_ID).expect("stats");
+        let slop_before = db.get_channel(CHANNEL_ID).expect("ch").expect("row").rolling_slop_score;
+
+        let v_dup = video("vidDUP00002", "Cross-Posted Reupload", "pending");
+        seed(&p, &v_dup, Some(&full_text));
+        let dup_insight = p
+            .judge_transcript(p.db().expect("db"), &v_dup, &db.get_transcript(&v_dup.id).expect("r").expect("t"))
+            .await
+            .expect("skip dup");
+
+        // LLM must not have been called again.
+        assert_eq!(log.lock().expect("log").len(), 1);
+        assert_eq!(dup_insight.analyzer_type, DUPLICATE_ANALYZER);
+        assert!(!dup_insight.is_worth_keeping);
+        assert_eq!(db.get_video(&v_dup.id).expect("v").expect("row").status, STATUS_PROCESSED);
+        let meta = db.get_insight_meta(&v_dup.id).expect("meta").expect("row");
+        assert!(meta.excluded_manual);
+        assert!(
+            meta.excluded_reason.as_deref().is_some_and(|r| r.contains("vidORIG0001")),
+            "{:?}",
+            meta.excluded_reason
+        );
+        assert_eq!(db.get_all_kept_videos_with_details().expect("kept").len(), 1);
+        assert_eq!(db.get_channel(CHANNEL_ID).expect("ch").expect("row").rolling_slop_score, slop_before);
+    }
+
+    #[tokio::test]
+    async fn full_video_after_short_clip_is_analyzed_and_supersedes_clip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p = pipeline(&dir, Some(stub_llm(GOOD_ANSWER)));
+
+        let clip_text = distinct_prose(8, 1);
+        let full_text = distinct_prose(22, 1);
+
+        let v_clip = video("vidCLIP0001", "Teaser Clip", "pending");
+        seed(&p, &v_clip, Some(&clip_text));
+        let clip_res = p
+            .judge_transcript(p.db().expect("db"), &v_clip, &p.db().expect("db").get_transcript(&v_clip.id).expect("r").expect("t"))
+            .await
+            .expect("judge clip");
+        assert!(clip_res.is_worth_keeping);
+
+        let v_full = video("vidFULL0002", "Complete Talk", "pending");
+        seed(&p, &v_full, Some(&full_text));
+        let full_res = p
+            .judge_transcript(p.db().expect("db"), &v_full, &p.db().expect("db").get_transcript(&v_full.id).expect("r").expect("t"))
+            .await
+            .expect("judge full");
+        assert!(full_res.is_worth_keeping);
+
+        let db = p.db().expect("db");
+        let kept = db.get_all_kept_videos_with_details().expect("kept");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].0.id, "vidFULL0002");
+
+        let clip_meta = db.get_insight_meta("vidCLIP0001").expect("meta").expect("row");
+        assert!(clip_meta.excluded_manual);
+        assert!(
+            clip_meta.excluded_reason.as_deref().is_some_and(|r| r.contains("vidFULL0002")),
+            "{:?}",
+            clip_meta.excluded_reason
+        );
     }
 }

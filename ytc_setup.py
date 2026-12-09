@@ -123,14 +123,14 @@ RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
 # ready-made program is published for this version: nothing is downloaded,
 # because an unverified exe must never be fetched and run, and ytc.exe is
 # built from source instead.
-YTC_RELEASE_TAG = "v0.1.3"
+YTC_RELEASE_TAG = "v0.1.4"
 # What 'ytc.exe --version' must print for this app: the launcher and ytc.exe
 # belong to one release and work as a pair.
 YTC_VERSION = YTC_RELEASE_TAG.lstrip("v")
 YTC_EXE_NAME = "ytc.exe"
 YTC_EXE_URL = f"https://github.com/{GITHUB_REPO}/releases/download/{YTC_RELEASE_TAG}/{YTC_EXE_NAME}"
-YTC_EXE_SIZE = 12431360
-YTC_EXE_SHA256 = "bcae988112abec8e226d4323ed64266210ec439e9e60ca608f8cd7e3a69b9839"
+YTC_EXE_SIZE = 12548608
+YTC_EXE_SHA256 = "fe62098e24f833b0b2b3f5fb1b9fe2aafe062e33c4ad0c91cded01665bd209f1"
 
 # (import name, pip requirement). A '>=' in the requirement is a real minimum:
 # the check compares the installed version with it (see missing_pip_packages).

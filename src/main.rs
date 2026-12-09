@@ -4,6 +4,7 @@
 
 mod analyzer;
 mod db;
+mod dedup;
 mod extractor;
 mod models;
 mod pacing;
@@ -297,6 +298,12 @@ enum Commands {
     #[command(about = "List the videos disqualified by hand, most recent first")]
     Excluded,
 
+    #[command(about = "Find and disqualify duplicate videos already in the library (re-uploads and verbatim clips whose transcript is already covered by another kept video). Keeps the longest or earliest copy; nothing is deleted and 'ytc include' restores any video")]
+    Deduplicate {
+        #[arg(long, help = "Show which duplicate videos would be disqualified without changing the database")]
+        dry_run: bool,
+    },
+
     #[command(about = "Combine another library with this one, for example the one of a second PC: channels, videos, transcripts, insights and categories of the other database file are copied into the current database. One transaction, nothing is lost: for a video in both, the better analysis (LLM over heuristic, then the more recent one) and the longer transcript are kept; channel statuses set by hand, disqualifications and categories set by hand survive. The other file is only read")]
     MergeDb {
         #[arg(value_name = "OTHER_DB", help = "The database file of the other library. It is opened read-only")]
@@ -438,10 +445,16 @@ async fn main() -> anyhow::Result<()> {
 
     match command {
         Commands::AddChannel { input } => {
+            let trimmed = input.trim();
+            if trimmed.starts_with("UC") && trimmed.len() == 24 {
+                if let Some(existing) = db.get_channel(trimmed)? {
+                    anyhow::bail!("This channel already exists ({}).", existing.title);
+                }
+            }
             println!("{}", format!("Resolving channel: {}", input).cyan());
             let (channel_id, channel_title) = rss::resolve_channel(&pipeline.http_client, &input).await?;
 
-            db.upsert_channel(&new_active_channel(&channel_id, &channel_title))?;
+            db.add_channel(&new_active_channel(&channel_id, &channel_title))?;
             println!(
                 "{} Added channel: {} ({})",
                 "✓".green().bold(),
@@ -858,6 +871,61 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
             println!("\nUndo with: ytc include <video id>\n");
+        }
+
+        Commands::Deduplicate { dry_run } => {
+            let kept = db.list_kept_transcripts_for_dedup(None)?;
+            let dups = dedup::find_existing_duplicates(&kept);
+            if dups.is_empty() {
+                println!("{}", "No duplicate videos found in the library.".green());
+                return Ok(());
+            }
+            let total = dups.len();
+            if dry_run {
+                println!(
+                    "\nFound {} duplicate video(s) across {} kept transcript(s):\n",
+                    total,
+                    kept.len()
+                );
+                for (dup_id, m) in &dups {
+                    let pct = (m.overlap_ratio * 100.0).round() as u32;
+                    let dup_title = db.get_video(dup_id)?.map(|v| v.title).unwrap_or_else(|| dup_id.clone());
+                    println!(
+                        "  • {} ({}) -> duplicate of {} ({}) [{}% match, {}w vs {}w]",
+                        dup_id.cyan(),
+                        truncate_chars(&dup_title, 44),
+                        m.original_video_id.green(),
+                        truncate_chars(&m.original_title, 44),
+                        pct,
+                        m.candidate_word_count,
+                        m.original_word_count
+                    );
+                }
+                println!(
+                    "\n{}",
+                    "Dry run: database was not changed. Run 'ytc deduplicate' to move these duplicates out of the library."
+                        .yellow()
+                );
+                return Ok(());
+            }
+            for (dup_id, m) in &dups {
+                let pct = (m.overlap_ratio * 100.0).round() as u32;
+                db.exclude_video(dup_id, Some(&m.reason()))?;
+                println!(
+                    "  {} Disqualified duplicate {} -> duplicate of {} ({}) [{}% match]",
+                    "🧹".yellow(),
+                    dup_id.cyan(),
+                    m.original_video_id.green(),
+                    truncate_chars(&m.original_title, 48),
+                    pct
+                );
+            }
+            println!(
+                "\n{} Disqualified {} duplicate video(s). Undo any entry with: ytc include <video id>",
+                "✓".green().bold(),
+                total
+            );
+            println!("Refresh and prune wiki pages with: {}", wiki_prune_command(&wiki_dir));
         }
 
         Commands::MergeDb { other } => {
@@ -3356,6 +3424,8 @@ mod tests {
             _ => panic!("not the include command"),
         }
         assert!(matches!(parse(&["excluded"]).ok().expect("valid").command, Commands::Excluded));
+        assert!(matches!(parse(&["deduplicate"]).ok().expect("valid").command, Commands::Deduplicate { dry_run: false }));
+        assert!(matches!(parse(&["deduplicate", "--dry-run"]).ok().expect("valid").command, Commands::Deduplicate { dry_run: true }));
         assert!(parse(&["exclude"]).is_err(), "a video is required");
         assert!(parse(&["include"]).is_err(), "a video is required");
         assert!(parse(&["include", ID, "--reason", "x"]).is_err(), "include takes no reason");

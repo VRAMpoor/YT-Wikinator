@@ -195,7 +195,7 @@ python ytc_setup.py --self-test  # built-in checks of the setup logic (no networ
 
 - **The app's own files are inside the app folder.** The Control Center looks for `llama-server.exe` in `bin/llama`, for the model in `models/`, and for `ytc.exe` in `target/release` and then in the app folder itself. A path in `config.json` is tried first; a relative path there means inside the app folder. No other folder on the PC is searched. Besides the Desktop shortcut, three things end up outside the app folder: the Python packages (in the Python that runs the setup, normally the one that runs the app), pip's download cache (by default `%LOCALAPPDATA%\pip\cache`, about 1.44 GB on a test PC) and the Whisper model (by default `%USERPROFILE%\.cache\huggingface\hub\models--Systran--faster-whisper-base`).
 - If something does not start, the reason is in the log pane and in `logs/control_center.log`, `logs/llama-server.log` and `logs/ytc-server.log`.
-- **`ytc.exe` and the launcher belong together.** The Control Center and the setup check compare what `ytc.exe --version` prints with the version of the app (0.1.3). A `ytc.exe` that does not match is reported in the setup check and in the log (`found X, need Y`), and the Control Center does not start it. If `ytc.exe --version` itself fails (for example while an antivirus program scans the file), that error is shown and nothing is said about the version; the next action asks again. To replace a `ytc.exe` that does not match: stop the web server and any crawl, press **SETUP CHECK** and use the install button, or run `python ytc_setup.py --install`. By hand: `cargo build --release`.
+- **`ytc.exe` and the launcher belong together.** The Control Center and the setup check compare what `ytc.exe --version` prints with the version of the app (0.1.4). A `ytc.exe` that does not match is reported in the setup check and in the log (`found X, need Y`), and the Control Center does not start it. If `ytc.exe --version` itself fails (for example while an antivirus program scans the file), that error is shown and nothing is said about the version; the next action asks again. To replace a `ytc.exe` that does not match: stop the web server and any crawl, press **SETUP CHECK** and use the install button, or run `python ytc_setup.py --install`. By hand: `cargo build --release`.
 
 ### In the Control Center
 
@@ -425,6 +425,7 @@ It prints the insight with topic verdict, quality score, whether the video is ke
 ./target/release/ytc crawl --limit 3      # fetch and judge up to 3 new videos per channel
 ./target/release/ytc channel-health       # status, average and what became of each channel's videos
 ```
+Adding a channel that is already tracked is rejected automatically (`This channel already exists`) in both the CLI and web UI without altering its existing status or score.
 
 ### 3. Watch Channels Around the Clock
 `ytc watch` crawls all tracked channels on a timer.
@@ -461,6 +462,18 @@ You can take any video out of the wiki, whatever the model said.
 - `ytc include` hands the decision back to the stored judgment. The video is back in the library if topic, quality and amount of information allow it.
 - In the web UI every insight card has a **Remove from wiki** button (with a confirmation and an Undo). The **Disqualified** filter lists the removed videos, each with a **Restore** button. Then press **Sync Wiki**: the video leaves the index and the topic pages. Its own page file stays until you run `ytc wiki --prune`; the web UI has no button for that.
 - In the Control Center: the **Disqualify video** line with **Disqualify** and **Restore**.
+
+### Duplicate detection & deduplication
+
+During `crawl`, `discover`, and `process-video`, cleaned transcripts are checked against kept videos in the library (6-word shingle containment) before invoking the LLM. Cross-channel or same-channel re-uploads and verbatim clips are skipped without scoring and marked disqualified with the original video ID and match percentage (`Duplicate of <id>: ...`). If a complete video arrives later and covers an earlier shorter clip, the shorter clip is automatically superseded (`Duplicate clip of <id>: ...`).
+
+To clean up duplicates already filed in an existing database, keeping the longest or earliest copy of each video:
+
+```bash
+./target/release/ytc deduplicate --dry-run   # preview matches without changing the database
+./target/release/ytc deduplicate             # disqualify duplicates (undo any with: ytc include <video id>)
+./target/release/ytc wiki --prune            # refresh the wiki and move stale pages to .ytc-pruned/
+```
 
 ### Re-analysing stored videos
 

@@ -1003,18 +1003,63 @@ async fn handle_get_channels(State(state): State<Arc<AppState>>) -> impl IntoRes
     }
 }
 
-async fn handle_add_channel(
-    State(state): State<Arc<AppState>>,
-    Json(payload): Json<AddChannelPayload>,
-) -> impl IntoResponse {
-    let (ch_id, ch_title) = match crate::rss::resolve_channel(&state.pipeline.http_client, &payload.input).await {
-        Ok(res) => res,
-        Err(e) => return Json(serde_json::json!({"status": "error", "message": format!("Could not resolve channel: {}", e)})),
+fn is_uc_channel_id(s: &str) -> bool {
+    s.len() == 24
+        && s.starts_with("UC")
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Extracts a `UC...` channel ID directly from a bare ID or a YouTube
+/// `/channel/<id>` URL so duplicate tracking requests can be rejected locally.
+fn extract_direct_channel_id(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if is_uc_channel_id(trimmed) {
+        return Some(trimmed.to_string());
+    }
+    let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else if trimmed.starts_with("youtube.com/")
+        || trimmed.starts_with("www.youtube.com/")
+        || trimmed.starts_with("m.youtube.com/")
+    {
+        format!("https://{}", trimmed)
+    } else {
+        return None;
     };
+    let parsed = reqwest::Url::parse(&with_scheme).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if !matches!(host.as_str(), "youtube.com" | "www.youtube.com" | "m.youtube.com") {
+        return None;
+    }
+    let mut segments = parsed.path_segments()?;
+    if segments.next()?.eq_ignore_ascii_case("channel") {
+        if let Some(id) = segments.next().filter(|id| is_uc_channel_id(id)) {
+            return Some(id.to_string());
+        }
+    }
+    None
+}
+
+/// Answer of `POST /api/channels/add` once `(ch_id, ch_title)` is known.
+/// Rejects channels that are already tracked with `already_exists: true`.
+fn add_tracked_channel_json(db: &Database, ch_id: &str, ch_title: &str) -> serde_json::Value {
+    match db.get_channel(ch_id) {
+        Ok(Some(existing)) => {
+            return serde_json::json!({
+                "status": "error",
+                "already_exists": true,
+                "channel_id": existing.id,
+                "title": existing.title,
+                "message": format!("This channel already exists ({}).", existing.title),
+            });
+        }
+        Ok(None) => {}
+        Err(e) => return serde_json::json!({"status": "error", "message": e.to_string()}),
+    }
 
     let channel = crate::models::Channel {
-        id: ch_id.clone(),
-        title: ch_title.clone(),
+        id: ch_id.to_string(),
+        title: ch_title.to_string(),
         url: format!("https://www.youtube.com/channel/{}", ch_id),
         status: "active".to_string(),
         rolling_slop_score: None,
@@ -1022,19 +1067,44 @@ async fn handle_add_channel(
         last_crawled_at: None,
     };
 
+    match db.add_channel(&channel) {
+        Ok(_) => serde_json::json!({
+            "status": "success",
+            "channel_id": ch_id,
+            "title": ch_title
+        }),
+        Err(e) => {
+            let msg = e.to_string();
+            serde_json::json!({
+                "status": "error",
+                "already_exists": msg.to_lowercase().contains("already exists"),
+                "message": msg
+            })
+        }
+    }
+}
+
+async fn handle_add_channel(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<AddChannelPayload>,
+) -> impl IntoResponse {
     let db = match state.pipeline.db() {
         Ok(d) => d,
         Err(e) => return Json(serde_json::json!({"status": "error", "message": e.to_string()})),
     };
 
-    match db.upsert_channel(&channel) {
-        Ok(_) => Json(serde_json::json!({
-            "status": "success",
-            "channel_id": ch_id,
-            "title": ch_title
-        })),
-        Err(e) => Json(serde_json::json!({"status": "error", "message": e.to_string()})),
+    if let Some(direct_id) = extract_direct_channel_id(&payload.input) {
+        if let Ok(Some(existing)) = db.get_channel(&direct_id) {
+            return Json(add_tracked_channel_json(&db, &existing.id, &existing.title));
+        }
     }
+
+    let (ch_id, ch_title) = match crate::rss::resolve_channel(&state.pipeline.http_client, &payload.input).await {
+        Ok(res) => res,
+        Err(e) => return Json(serde_json::json!({"status": "error", "message": format!("Could not resolve channel: {}", e)})),
+    };
+
+    Json(add_tracked_channel_json(&db, &ch_id, &ch_title))
 }
 
 async fn handle_toggle_channel(
@@ -3945,6 +4015,9 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
           showToast(`✓ Tracked: ${res.title}`);
           document.getElementById('add-channel-input').value = '';
           await loadData();
+        } else if (res.already_exists) {
+          showToast(res.message || 'This channel already exists.', 5000);
+          alert(res.message || 'This channel already exists.');
         } else {
           alert('Error: ' + res.message);
         }
@@ -5749,5 +5822,54 @@ mod tests {
         assert!(!script.contains("<= 45"));
         assert!(script.contains("/api/status"));
         assert!(script.contains("/api/reanalyze"));
+    }
+
+    #[test]
+    fn adding_an_existing_channel_is_rejected_with_already_exists_message() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = crate::db::Database::open(dir.path().join("ytc.db")).expect("open test db");
+        let id = "UC0000000000000000000099";
+
+        let first = add_tracked_channel_json(&db, id, "Test Creator");
+        assert_eq!(first["status"], "success");
+
+        db.set_channel_status(id, "muted").expect("mute");
+
+        let second = add_tracked_channel_json(&db, id, "Different Name");
+        assert_eq!(second["status"], "error");
+        assert_eq!(second["already_exists"], true);
+        let msg = second["message"].as_str().expect("message");
+        assert!(msg.contains("This channel already exists"), "got {msg}");
+
+        let stored = db.get_channel(id).expect("read").expect("row");
+        assert_eq!(stored.title, "Test Creator");
+        assert_eq!(stored.status, "muted");
+    }
+
+    #[test]
+    fn extract_direct_channel_id_recognizes_bare_ids_and_channel_urls() {
+        let id = "UC0000000000000000000099";
+        assert_eq!(extract_direct_channel_id(id).as_deref(), Some(id));
+        assert_eq!(
+            extract_direct_channel_id(&format!("  https://www.youtube.com/channel/{}  ", id)).as_deref(),
+            Some(id)
+        );
+        assert_eq!(
+            extract_direct_channel_id(&format!("https://www.youtube.com/channel/{}/videos?view=0", id)).as_deref(),
+            Some(id)
+        );
+        assert_eq!(
+            extract_direct_channel_id(&format!("youtube.com/channel/{}", id)).as_deref(),
+            Some(id)
+        );
+        assert_eq!(extract_direct_channel_id("@somehandle"), None);
+        assert_eq!(extract_direct_channel_id("https://example.com/channel/UC0000000000000000000099"), None);
+    }
+
+    #[test]
+    fn submit_add_channel_handles_already_exists_response() {
+        let script = page_script();
+        assert!(script.contains("res.already_exists"), "submitAddChannel must handle already_exists");
+        assert!(script.contains("This channel already exists"));
     }
 }

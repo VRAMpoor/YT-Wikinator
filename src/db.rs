@@ -498,6 +498,39 @@ impl Database {
         Ok(())
     }
 
+    /// Inserts a new tracked channel, refusing when the channel ID already exists
+    /// so duplicate adds are rejected cleanly without touching the existing row.
+    pub fn add_channel(&self, channel: &Channel) -> Result<()> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT title FROM channels WHERE id = ?1",
+                params![channel.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(existing_title) = existing {
+            anyhow::bail!("This channel already exists ({})", existing_title);
+        }
+        tx.execute(
+            r#"
+            INSERT INTO channels (id, title, url, status, rolling_slop_score, created_at, last_crawled_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "#,
+            params![
+                channel.id,
+                channel.title,
+                channel.url,
+                channel.status,
+                channel.rolling_slop_score,
+                channel.created_at,
+                channel.last_crawled_at,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn get_channel(&self, channel_id: &str) -> Result<Option<Channel>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, title, url, status, rolling_slop_score, created_at, last_crawled_at FROM channels WHERE id = ?1",
@@ -1545,6 +1578,62 @@ impl Database {
             list.push(r?);
         }
         Ok(list)
+    }
+
+    /// Every currently kept video that has a non-trivial transcript, ordered
+    /// oldest-published first for canonical duplicate resolution.
+    pub fn list_kept_transcripts_for_dedup(
+        &self,
+        exclude_video_id: Option<&str>,
+    ) -> Result<Vec<crate::dedup::StoredKeptTranscript>> {
+        let mut stmt = self.conn.prepare(&format!(
+            r#"
+            SELECT v.id, v.title, v.published_at, t.text
+            FROM videos v
+            JOIN insights i ON v.id = i.video_id
+            JOIN transcripts t ON v.id = t.video_id
+            WHERE {KEPT_SQL}
+              AND (?1 IS NULL OR v.id != ?1)
+              AND LENGTH(t.text) >= 100
+            ORDER BY v.published_at ASC, v.id ASC
+            "#,
+        ))?;
+        let rows = stmt.query_map(params![exclude_video_id], |r| {
+            Ok(crate::dedup::StoredKeptTranscript {
+                video_id: r.get(0)?,
+                title: r.get(1)?,
+                published_at: r.get(2)?,
+                text: r.get(3)?,
+            })
+        })?;
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r?);
+        }
+        Ok(list)
+    }
+
+    /// Checks whether `cleaned_text` duplicates any video currently in the
+    /// library (other than `video_id` itself).
+    pub fn find_duplicate_of(
+        &self,
+        video_id: &str,
+        cleaned_text: &str,
+    ) -> Result<Option<crate::dedup::DuplicateMatch>> {
+        let kept = self.list_kept_transcripts_for_dedup(Some(video_id))?;
+        Ok(crate::dedup::find_best_match(cleaned_text, &kept))
+    }
+
+    /// Finds any kept shorter clips in the library that are covered by a newly
+    /// kept `cleaned_text` for `video_id`.
+    pub fn find_kept_clips_subsumed_by(
+        &self,
+        video_id: &str,
+        title: &str,
+        cleaned_text: &str,
+    ) -> Result<Vec<(String, crate::dedup::DuplicateMatch)>> {
+        let kept = self.list_kept_transcripts_for_dedup(Some(video_id))?;
+        Ok(crate::dedup::find_subsumed_clips(video_id, title, cleaned_text, &kept))
     }
 
     pub fn get_all_mentioned_creators(&self) -> Result<Vec<(String, String)>> {
@@ -4011,5 +4100,71 @@ mod tests {
                 stmt.query_map([], |r| r.get(1)).expect("query").collect::<rusqlite::Result<_>>().expect("rows");
             assert_eq!(schema, columns.to_vec(), "columns of {}", table);
         }
+    }
+
+    #[test]
+    fn add_channel_rejects_existing_channel_without_changing_it() {
+        let (_dir, db) = test_db();
+        let ch = Channel {
+            id: "UC1234567890123456789012".to_string(),
+            title: "Original Channel".to_string(),
+            url: "https://www.youtube.com/channel/UC1234567890123456789012".to_string(),
+            status: "active".to_string(),
+            rolling_slop_score: None,
+            created_at: Utc::now().to_rfc3339(),
+            last_crawled_at: None,
+        };
+        db.add_channel(&ch).expect("initial add");
+        db.set_channel_status(&ch.id, "muted").expect("mute");
+
+        let dup = Channel {
+            title: "Renamed Duplicate".to_string(),
+            status: "active".to_string(),
+            ..ch.clone()
+        };
+        let err = db.add_channel(&dup).expect_err("duplicate add must fail");
+        assert!(
+            err.to_string().contains("This channel already exists"),
+            "unexpected error: {err}"
+        );
+
+        let stored = db.get_channel(&ch.id).expect("read").expect("row");
+        assert_eq!(stored.title, "Original Channel");
+        assert_eq!(stored.status, "muted");
+    }
+
+    #[test]
+    fn find_duplicate_of_ignores_excluded_and_below_cutoff_and_matches_kept() {
+        let (_dir, db) = test_db();
+        add_channel(&db, "UC1");
+        let text = "Distributed consensus protocols tolerate crash faults across replicated state \
+                    machines using leader election and monotonic log indices so every node commits \
+                    identical commands in strict sequential order even during network partitions \
+                    or delayed packet delivery across data centers";
+        let save_sample = |id: &str, slop: u32, keep: bool| {
+            add_video(&db, id, "UC1");
+            db.save_transcript(&CleanedTranscript {
+                video_id: id.to_string(),
+                raw_char_count: text.len(),
+                cleaned_char_count: text.len(),
+                stripped_ad_seconds: 0.0,
+                stripped_segments_count: 0,
+                text: text.to_string(),
+            })
+            .expect("transcript");
+            db.save_insight(&insight(id, slop, keep, &[])).expect("insight");
+        };
+
+        save_sample("v_slop", 80, false);
+        save_sample("v_excluded", 10, true);
+        db.exclude_video("v_excluded", Some("spam")).expect("exclude");
+        assert!(db.find_duplicate_of("v_new", text).expect("lookup").is_none());
+
+        save_sample("v_kept", 10, true);
+        // Must not match itself.
+        assert!(db.find_duplicate_of("v_kept", text).expect("self").is_none());
+        // Must match the kept video for a new video ID.
+        let hit = db.find_duplicate_of("v_new", text).expect("dup").expect("match");
+        assert_eq!(hit.original_video_id, "v_kept");
     }
 }
